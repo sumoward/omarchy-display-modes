@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "sumoward.display-modes",
+  "name": "Display Modes",
+  "version": "1.0.0",
+  "author": "sumoward",
+  "description": "SUPER+P display mode switcher (Mirror, Extend, External Only, Built-in Only) and one-key monitor workspace swap.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "DisplayModes.qml"
+  },
+  "barWidget": {
+    "displayName": "Display Modes",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

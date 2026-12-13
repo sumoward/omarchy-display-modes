@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""Omarchy Display Modes CLI and Hyprland monitor controller.
+
+Provides SUPER+P display mode switching (Mirror, Extend, External Only,
+Built-in Only), one-key monitor workspace swapping, and automatic rollback
+on failed monitor transitions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+VERSION = "1.0.0"
+APP_NAME = "Display Modes"
+MONITOR_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+CYCLE_ORDER = ("extend", "mirror", "external", "internal")
+VALID_MODES = frozenset(CYCLE_ORDER)
+EXTEND_POSITIONS = {
+    "right": "auto-right",
+    "left": "auto-left",
+    "above": "auto-up",
+    "below": "auto-down",
+}
+
+MODE_META: dict[str, dict[str, str]] = {
+    "mirror": {
+        "label": "Mirror",
+        "shortLabel": "Mirror",
+        "subtitle": "Duplicate screen across connected displays",
+        "icon": "⧉",
+        "nerdIcon": "󰍺",
+    },
+    "extend": {
+        "label": "Extend",
+        "shortLabel": "Extend",
+        "subtitle": "Side-by-side workspace across displays",
+        "icon": "⊞",
+        "nerdIcon": "󰍹",
+    },
+    "external": {
+        "label": "External Only",
+        "shortLabel": "External",
+        "subtitle": "Use external display(s) and disable built-in panel",
+        "icon": "▣",
+        "nerdIcon": "󰶐",
+    },
+    "internal": {
+        "label": "Built-in Only",
+        "shortLabel": "Built-in",
+        "subtitle": "Use built-in laptop display only",
+        "icon": "▭",
+        "nerdIcon": "󰌢",
+    },
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "extend_position": "right",
+    "preferred_scale": "auto",
+    "notifications": True,
+    "internal_prefixes": ("eDP-", "LVDS-", "DSI-"),
+}
+
+
+class DisplayModesError(RuntimeError):
+    """Raised when monitor detection or mode switching fails."""
+
+
+def xdg_config_dir() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "omarchy" / "display-modes"
+
+
+def xdg_state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "omarchy" / "display-modes"
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
+
+
+def load_config() -> dict[str, Any]:
+    config = dict(DEFAULT_CONFIG)
+    cfg_file = xdg_config_dir() / "config"
+    if not cfg_file.is_file():
+        return config
+
+    raw_text = cfg_file.read_text(encoding="utf-8")
+    for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise DisplayModesError(
+                f"Malformed config line {lineno} in {cfg_file}: expected key=value"
+            )
+        key, value = (part.strip() for part in line.split("=", 1))
+        if key == "extend_position":
+            if value not in EXTEND_POSITIONS:
+                raise DisplayModesError(
+                    f"Invalid extend_position '{value}' in {cfg_file}; "
+                    f"expected one of {', '.join(EXTEND_POSITIONS)}"
+                )
+            config["extend_position"] = value
+        elif key == "preferred_scale":
+            if value != "auto":
+                try:
+                    scale_val = float(value)
+                except ValueError as exc:
+                    raise DisplayModesError(
+                        f"Invalid preferred_scale '{value}' in {cfg_file}"
+                    ) from exc
+                if scale_val <= 0 or scale_val > 4:
+                    raise DisplayModesError(
+                        f"preferred_scale out of range (0 < scale <= 4) in {cfg_file}"
+                    )
+                config["preferred_scale"] = f"{scale_val:g}"
+            else:
+                config["preferred_scale"] = "auto"
+        elif key == "notifications":
+            low = value.lower()
+            if low in ("on", "true", "1", "yes"):
+                config["notifications"] = True
+            elif low in ("off", "false", "0", "no"):
+                config["notifications"] = False
+            else:
+                raise DisplayModesError(
+                    f"Invalid notifications value '{value}' in {cfg_file}; use on or off"
+                )
+        elif key == "internal_prefixes":
+            prefixes = tuple(p.strip() for p in value.split(",") if p.strip())
+            if not prefixes:
+                raise DisplayModesError(f"internal_prefixes cannot be empty in {cfg_file}")
+            config["internal_prefixes"] = prefixes
+        else:
+            raise DisplayModesError(f"Unknown config key '{key}' on line {lineno} in {cfg_file}")
+
+    return config
+
+
+def validate_monitor_name(name: str) -> str:
+    if not isinstance(name, str) or not MONITOR_NAME_RE.match(name):
+        raise DisplayModesError(f"Refusing invalid monitor name: {name!r}")
+    return name
+
+
+def is_internal_monitor(name: str, prefixes: tuple[str, ...]) -> bool:
+    lower_name = name.lower()
+    return any(lower_name.startswith(prefix.lower()) for prefix in prefixes)
+
+
+def run_hyprctl(args: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess[str]:
+    hyprctl = shutil.which("hyprctl")
+    if not hyprctl:
+        raise DisplayModesError("hyprctl not found in PATH")
+    try:
+        return subprocess.run(
+            [hyprctl, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DisplayModesError(f"Failed to execute hyprctl {' '.join(args)}: {exc}") from exc
+
+
+def normalize_monitor(raw: dict[str, Any], prefixes: tuple[str, ...]) -> dict[str, Any]:
+    name = validate_monitor_name(str(raw.get("name", "")))
+    mirror_raw = raw.get("mirrorOf", "")
+    mirror_of = "" if not mirror_raw or str(mirror_raw).lower() == "none" else validate_monitor_name(str(mirror_raw))
+
+    active_ws = raw.get("activeWorkspace") or {}
+    ws_id = active_ws.get("id") if isinstance(active_ws, dict) else None
+    ws_name = str(active_ws.get("name", "")) if isinstance(active_ws, dict) else ""
+
+    return {
+        "name": name,
+        "kind": "internal" if is_internal_monitor(name, prefixes) else "external",
+        "description": str(raw.get("description", "")),
+        "width": int(raw.get("width") or 0),
+        "height": int(raw.get("height") or 0),
+        "refreshRate": float(raw.get("refreshRate") or 0.0),
+        "x": int(raw.get("x") or 0),
+        "y": int(raw.get("y") or 0),
+        "scale": float(raw.get("scale") or 1.0),
+        "transform": int(raw.get("transform") or 0),
+        "disabled": bool(raw.get("disabled", False)),
+        "focused": bool(raw.get("focused", False)),
+        "mirrorOf": mirror_of,
+        "activeWorkspaceId": ws_id,
+        "activeWorkspaceName": ws_name,
+    }
+
+
+def query_monitors(config: dict[str, Any]) -> list[dict[str, Any]]:
+    prefixes = tuple(config["internal_prefixes"])
+    result = run_hyprctl(["monitors", "all", "-j"])
+    if result.returncode != 0 or not result.stdout.strip():
+        result = run_hyprctl(["monitors", "-j"])
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout).strip() or f"exit code {result.returncode}"
+        raise DisplayModesError(f"hyprctl monitors failed: {err}")
+    try:
+        raw_list = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise DisplayModesError(f"Invalid JSON from hyprctl monitors: {exc}") from exc
+    if not isinstance(raw_list, list):
+        raise DisplayModesError("Unexpected hyprctl monitors payload (expected JSON array)")
+
+    return [normalize_monitor(entry, prefixes) for entry in raw_list if isinstance(entry, dict)]
+
+
+def detect_active_mode(monitors: list[dict[str, Any]]) -> str:
+    enabled = [m for m in monitors if not m["disabled"]]
+    if not enabled:
+        return "unknown"
+
+    if any(m["mirrorOf"] for m in enabled):
+        return "mirror"
+
+    internals = [m for m in monitors if m["kind"] == "internal"]
+    enabled_internal = [m for m in enabled if m["kind"] == "internal"]
+    enabled_external = [m for m in enabled if m["kind"] == "external"]
+
+    if enabled_internal and enabled_external:
+        return "extend"
+    if not internals and len(enabled_external) >= 2:
+        return "extend"
+    if enabled_external and not enabled_internal:
+        return "external"
+    if enabled_internal and not enabled_external:
+        return "internal"
+    return "unknown"
+
+
+def compute_swap_pair(monitors: list[dict[str, Any]]) -> list[str]:
+    independent = [m for m in monitors if not m["disabled"] and not m["mirrorOf"]]
+    if len(independent) < 2:
+        return []
+    focused = [m for m in independent if m["focused"]]
+    if focused:
+        first = focused[0]
+        others = [m for m in independent if m["name"] != first["name"]]
+        return [first["name"], others[0]["name"]]
+    return [independent[0]["name"], independent[1]["name"]]
+
+
+def compute_modes(monitors: list[dict[str, Any]], active_mode: str) -> list[dict[str, Any]]:
+    internals = [m for m in monitors if m["kind"] == "internal"]
+    externals = [m for m in monitors if m["kind"] == "external"]
+    has_multi = len(monitors) >= 2
+
+    availability = {
+        "mirror": (has_multi, "" if has_multi else "Connect a second display"),
+        "extend": (has_multi, "" if has_multi else "Connect a second display"),
+        "external": (bool(externals), "" if externals else "No external display connected"),
+        "internal": (bool(internals), "" if internals else "No built-in display detected"),
+    }
+
+    modes: list[dict[str, Any]] = []
+    for mode_id in CYCLE_ORDER:
+        meta = MODE_META[mode_id]
+        available, reason = availability[mode_id]
+        modes.append(
+            {
+                "id": mode_id,
+                "label": meta["label"],
+                "shortLabel": meta["shortLabel"],
+                "subtitle": meta["subtitle"],
+                "icon": meta["icon"],
+                "nerdIcon": meta["nerdIcon"],
+                "available": available,
+                "active": active_mode == mode_id,
+                "reason": reason,
+            }
+        )
+    return modes
+
+
+def build_status(monitors: list[dict[str, Any]]) -> dict[str, Any]:
+    active_mode = detect_active_mode(monitors)
+    modes = compute_modes(monitors, active_mode)
+    swap_pair = compute_swap_pair(monitors)
+    can_swap = len(swap_pair) == 2
+
+    if active_mode in MODE_META:
+        active_label = MODE_META[active_mode]["label"]
+        short_label = MODE_META[active_mode]["shortLabel"]
+        icon = MODE_META[active_mode]["icon"]
+        nerd_icon = MODE_META[active_mode]["nerdIcon"]
+    else:
+        active_label = "Unknown"
+        short_label = "Displays"
+        icon = "▭"
+        nerd_icon = "󰍹"
+
+    enabled_names = [m["name"] for m in monitors if not m["disabled"]]
+    tooltip_lines = [f"Display Mode: {active_label}"]
+    if enabled_names:
+        tooltip_lines.append(f"Active: {', '.join(enabled_names)}")
+    if can_swap:
+        tooltip_lines.append(f"Swap workspaces: {swap_pair[0]} <-> {swap_pair[1]}")
+    tooltip_lines.append("Left-click: switcher • Middle-click: cycle • Right-click: swap")
+
+    return {
+        "activeMode": active_mode,
+        "activeLabel": active_label,
+        "shortLabel": short_label,
+        "icon": icon,
+        "nerdIcon": nerd_icon,
+        "text": f"{icon} {short_label}",
+        "tooltip": "\n".join(tooltip_lines),
+        "class": [active_mode, "swappable" if can_swap else "single"],
+        "canSwap": can_swap,
+        "swapPair": swap_pair,
+        "monitors": monitors,
+        "modes": modes,
+        "updatedAt": int(time.time()),
+    }
+
+
+def _scale_for(mon: dict[str, Any], config: dict[str, Any]) -> str:
+    pref = config.get("preferred_scale", "auto")
+    if pref != "auto":
+        return str(pref)
+    scale = float(mon.get("scale") or 0)
+    return f"{scale:g}" if scale > 0 else "auto"
+
+
+def build_mode_rules(
+    mode: str, monitors: list[dict[str, Any]], config: dict[str, Any]
+) -> list[str]:
+    if mode not in VALID_MODES:
+        raise DisplayModesError(f"Unknown mode: {mode}")
+
+    internals = [m for m in monitors if m["kind"] == "internal"]
+    externals = [m for m in monitors if m["kind"] == "external"]
+
+    if mode == "mirror":
+        if len(monitors) < 2:
+            raise DisplayModesError("Mirror mode requires at least two connected displays.")
+        primary = internals[0] if internals else externals[0]
+        others = [m for m in monitors if m["name"] != primary["name"]]
+        rules = [f"{primary['name']},preferred,auto,{_scale_for(primary, config)}"]
+        for mon in others:
+            rules.append(
+                f"{mon['name']},preferred,auto,{_scale_for(mon, config)},mirror,{primary['name']}"
+            )
+        return rules
+
+    if mode == "extend":
+        if len(monitors) < 2:
+            raise DisplayModesError("Extend mode requires at least two connected displays.")
+        primary = internals[0] if internals else externals[0]
+        others = [m for m in monitors if m["name"] != primary["name"]]
+        pos_kw = EXTEND_POSITIONS.get(config.get("extend_position", "right"), "auto-right")
+        rules = [f"{primary['name']},preferred,0x0,{_scale_for(primary, config)}"]
+        for mon in others:
+            rules.append(f"{mon['name']},preferred,{pos_kw},{_scale_for(mon, config)}")
+        return rules
+
+    if mode == "external":
+        if not externals:
+            raise DisplayModesError("External Only mode requires a connected external display.")
+        # Enable external monitors first so we never drop to 0 active displays.
+        rules = [
+            f"{mon['name']},preferred,auto,{_scale_for(mon, config)}" for mon in externals
+        ]
+        for mon in internals:
+            rules.append(f"{mon['name']},disable")
+        return rules
+
+    # mode == "internal"
+    if not internals:
+        raise DisplayModesError("Built-in Only mode requires a built-in display.")
+    rules = [f"{mon['name']},preferred,auto,{_scale_for(mon, config)}" for mon in internals]
+    for mon in externals:
+        rules.append(f"{mon['name']},disable")
+    return rules
+
+
+def build_restore_rules(snapshot: list[dict[str, Any]]) -> list[str]:
+    enabled = [m for m in snapshot if not m.get("disabled", False)]
+    disabled = [m for m in snapshot if m.get("disabled", False)]
+
+    rules: list[str] = []
+    # Re-enable non-mirrored monitors first, then mirrored monitors, then disable disabled ones.
+    for mon in sorted(enabled, key=lambda item: bool(item.get("mirrorOf"))):
+        name = validate_monitor_name(str(mon["name"]))
+        width = int(mon.get("width") or 0)
+        height = int(mon.get("height") or 0)
+        rate = float(mon.get("refreshRate") or 0.0)
+        res = f"{width}x{height}@{rate:.2f}" if width > 0 and height > 0 and rate > 0 else "preferred"
+        x = int(mon.get("x") or 0)
+        y = int(mon.get("y") or 0)
+        scale_val = float(mon.get("scale") or 1.0)
+        scale = f"{scale_val:g}" if scale_val > 0 else "auto"
+        rule = f"{name},{res},{x}x{y},{scale}"
+        transform = int(mon.get("transform") or 0)
+        if transform:
+            rule += f",transform,{transform}"
+        mirror_of = str(mon.get("mirrorOf") or "")
+        if mirror_of and mirror_of.lower() != "none":
+            rule += f",mirror,{validate_monitor_name(mirror_of)}"
+        rules.append(rule)
+
+    for mon in disabled:
+        name = validate_monitor_name(str(mon["name"]))
+        rules.append(f"{name},disable")
+
+    return rules
+
+
+def _hyprctl_output_failed(result: subprocess.CompletedProcess[str]) -> bool:
+    if result.returncode != 0:
+        return True
+    combined = f"{result.stdout}\n{result.stderr}".strip().lower()
+    if not combined:
+        return False
+    return combined.startswith("err") or "invalid" in combined or "unknown request" in combined
+
+
+def apply_rules(rules: list[str]) -> tuple[bool, str]:
+    for rule in rules:
+        res = run_hyprctl(["keyword", "monitor", rule])
+        if _hyprctl_output_failed(res):
+            detail = (res.stderr or res.stdout).strip() or f"exit code {res.returncode}"
+            return False, f"Failed applying monitor rule '{rule}': {detail}"
+    return True, ""
+
+
+def restore_snapshot(snapshot: list[dict[str, Any]]) -> tuple[bool, str]:
+    rules = build_restore_rules(snapshot)
+    if not rules:
+        return False, "Snapshot is empty"
+    return apply_rules(rules)
+
+
+def send_notification(title: str, body: str, config: dict[str, Any], urgency: str = "normal") -> None:
+    if not config.get("notifications", True):
+        return
+    notifier = shutil.which("omarchy-notification-send") or shutil.which("notify-send")
+    if not notifier:
+        return
+    try:
+        subprocess.run(
+            [notifier, "--app-name", APP_NAME, "-u", urgency, title, body],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def persist_state(status: dict[str, Any]) -> None:
+    try:
+        atomic_write_json(xdg_state_dir() / "state.json", status)
+    except OSError:
+        pass
+
+
+def cmd_status(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    monitors = query_monitors(config)
+    status = build_status(monitors)
+    persist_state(status)
+
+    if args.json:
+        print(json.dumps(status))
+        return 0
+
+    print(f"Active mode: {status['activeLabel']} ({status['activeMode']})")
+    for mode in status["modes"]:
+        mark = "*" if mode["active"] else " "
+        avail = "available" if mode["available"] else f"unavailable: {mode['reason']}"
+        print(f"  [{mark}] {mode['id']:<10} {mode['label']:<15} ({avail})")
+    if status["canSwap"]:
+        pair = status["swapPair"]
+        print(f"Workspace swap: ready ({pair[0]} <-> {pair[1]})")
+    else:
+        print("Workspace swap: unavailable (requires 2+ active monitors)")
+    return 0
+
+
+def apply_mode(mode: str, config: dict[str, Any], notify: bool = True) -> dict[str, Any]:
+    before = query_monitors(config)
+    rules = build_mode_rules(mode, before, config)
+
+    snapshot_path = xdg_state_dir() / "last-good.json"
+    atomic_write_json(snapshot_path, {"savedAt": int(time.time()), "monitors": before})
+
+    ok, err_msg = apply_rules(rules)
+    post_monitors: list[dict[str, Any]] = []
+    if ok:
+        try:
+            post_monitors = query_monitors(config)
+            if not any(not m["disabled"] for m in post_monitors):
+                ok = False
+                err_msg = "Mode switch left zero active displays."
+        except DisplayModesError as exc:
+            ok = False
+            err_msg = f"Post-switch verification failed: {exc}"
+
+    if not ok:
+        restored, restore_err = restore_snapshot(before)
+        if notify:
+            note = (
+                "Previous display layout restored."
+                if restored
+                else f"Rollback also encountered an error: {restore_err}"
+            )
+            send_notification("Display switch failed", f"{err_msg} {note}", config, urgency="critical")
+        try:
+            persist_state(build_status(query_monitors(config)))
+        except DisplayModesError:
+            pass
+        raise DisplayModesError(
+            f"{err_msg} ({'restored previous layout' if restored else f'rollback failed: {restore_err}'})"
+        )
+
+    status = build_status(post_monitors)
+    persist_state(status)
+    if notify:
+        send_notification(
+            f"Display mode: {MODE_META[mode]['label']}",
+            MODE_META[mode]["subtitle"],
+            config,
+        )
+    return status
+
+
+def cmd_set(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    status = apply_mode(args.mode, config, notify=not args.no_notify)
+    if args.json:
+        print(json.dumps(status))
+    else:
+        print(f"Switched to {status['activeLabel']} ({status['activeMode']})")
+    return 0
+
+
+def cmd_cycle(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    monitors = query_monitors(config)
+    status = build_status(monitors)
+    available = [m["id"] for m in status["modes"] if m["available"]]
+    if not available:
+        raise DisplayModesError("No display modes are currently available.")
+
+    active = status["activeMode"]
+    if active in available:
+        idx = available.index(active)
+        target = available[(idx + 1) % len(available)]
+    else:
+        target = available[0]
+
+    new_status = apply_mode(target, config, notify=not args.no_notify)
+    if args.json:
+        print(json.dumps(new_status))
+    else:
+        print(f"Switched to {new_status['activeLabel']} ({new_status['activeMode']})")
+    return 0
+
+
+def cmd_swap(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    monitors = query_monitors(config)
+    pair = compute_swap_pair(monitors)
+    if len(pair) < 2:
+        raise DisplayModesError(
+            "Workspace swap requires at least two active, non-mirrored monitors."
+        )
+
+    m1, m2 = validate_monitor_name(pair[0]), validate_monitor_name(pair[1])
+    res = run_hyprctl(["dispatch", "swapactiveworkspaces", m1, m2])
+    if _hyprctl_output_failed(res):
+        detail = (res.stderr or res.stdout).strip() or f"exit code {res.returncode}"
+        raise DisplayModesError(f"Failed to swap workspaces ({m1} <-> {m2}): {detail}")
+
+    refreshed = build_status(query_monitors(config))
+    persist_state(refreshed)
+    if not args.no_notify:
+        send_notification("Swapped monitor workspaces", f"{m1} ↔ {m2}", config)
+    if args.json:
+        print(json.dumps(refreshed))
+    else:
+        print(f"Swapped active workspaces between {m1} and {m2}")
+    return 0
+
+
+def cmd_overlay(_args: argparse.Namespace, _config: dict[str, Any]) -> int:
+    trigger_path = xdg_state_dir() / "overlay-trigger"
+    atomic_write_text(trigger_path, f"{time.time_ns()}\n")
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    snapshot_path = xdg_state_dir() / "last-good.json"
+    if not snapshot_path.is_file():
+        raise DisplayModesError(f"No saved monitor snapshot found at {snapshot_path}")
+    try:
+        payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise DisplayModesError(f"Corrupt monitor snapshot at {snapshot_path}: {exc}") from exc
+    monitors = payload.get("monitors")
+    if not isinstance(monitors, list) or not monitors:
+        raise DisplayModesError("Saved monitor snapshot is empty.")
+
+    ok, err_msg = restore_snapshot(monitors)
+    if not ok:
+        raise DisplayModesError(f"Rollback failed: {err_msg}")
+
+    refreshed = build_status(query_monitors(config))
+    persist_state(refreshed)
+    if not args.no_notify:
+        send_notification("Display layout restored", "Reverted to previous monitor configuration.", config)
+    if args.json:
+        print(json.dumps(refreshed))
+    else:
+        print("Restored previous monitor configuration.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="omarchy-display-modes",
+        description="SUPER+P display mode switcher and monitor workspace swapper for Omarchy.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show active display mode and connected monitors")
+    p_status.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    p_cycle = sub.add_parser("cycle", help="Cycle to the next available display mode")
+    p_cycle.add_argument("--json", action="store_true", help="Emit updated status as JSON")
+    p_cycle.add_argument("--no-notify", action="store_true", help="Suppress desktop notification")
+
+    p_set = sub.add_parser("set", help="Switch to a specific display mode")
+    p_set.add_argument("mode", choices=CYCLE_ORDER, help="Target display mode")
+    p_set.add_argument("--json", action="store_true", help="Emit updated status as JSON")
+    p_set.add_argument("--no-notify", action="store_true", help="Suppress desktop notification")
+
+    p_swap = sub.add_parser("swap", help="Swap active workspaces between two active monitors")
+    p_swap.add_argument("--json", action="store_true", help="Emit updated status as JSON")
+    p_swap.add_argument("--no-notify", action="store_true", help="Suppress desktop notification")
+
+    sub.add_parser("overlay", aliases=["toggle-overlay"], help="Toggle the Quattro display mode overlay")
+
+    p_rollback = sub.add_parser("rollback", help="Restore the last saved monitor configuration")
+    p_rollback.add_argument("--json", action="store_true", help="Emit restored status as JSON")
+    p_rollback.add_argument("--no-notify", action="store_true", help="Suppress desktop notification")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = load_config()
+        if args.command == "status":
+            return cmd_status(args, config)
+        if args.command == "cycle":
+            return cmd_cycle(args, config)
+        if args.command == "set":
+            return cmd_set(args, config)
+        if args.command == "swap":
+            return cmd_swap(args, config)
+        if args.command in ("overlay", "toggle-overlay"):
+            return cmd_overlay(args, config)
+        if args.command == "rollback":
+            return cmd_rollback(args, config)
+        parser.error(f"Unknown command: {args.command}")
+        return 2
+    except DisplayModesError as exc:
+        print(f"omarchy-display-modes: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
