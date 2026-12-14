@@ -130,10 +130,10 @@ PanelWindow {
       width: 440
       implicitHeight: contentCol.implicitHeight + 36
       anchors.centerIn: parent
-      radius: Commons.Style.cornerRadius > 0 ? Commons.Style.cornerRadius : 14
+      radius: Commons.Style && Commons.Style.cornerRadius > 0 ? Commons.Style.cornerRadius : 14
       color: Commons.Color ? Commons.Color.popups.background : "#161822"
       border.width: 1
-      border.color: Commons.Color ? Commons.Style.normalBorderColor : "#2e3448"
+      border.color: Commons.Style ? Commons.Style.normalBorderColor : "#2e3448"
 
       MouseArea {
         anchors.fill: parent
@@ -165,9 +165,9 @@ PanelWindow {
 
           Rectangle {
             radius: 6
-            color: Commons.Color ? Commons.Style.normalFill : "#222638"
+            color: Commons.Style ? Commons.Style.normalFill : "#222638"
             border.width: 1
-            border.color: Commons.Color ? Commons.Style.normalBorderColor : "#32384f"
+            border.color: Commons.Style ? Commons.Style.normalBorderColor : "#32384f"
             implicitWidth: badgeText.implicitWidth + 14
             implicitHeight: 24
 
@@ -203,14 +203,14 @@ PanelWindow {
               radius: Commons.Style ? Commons.Style.cornerRadius : 10
               opacity: isAvailable ? 1.0 : 0.42
               color: isSelected && isAvailable
-                ? (Commons.Color ? Commons.Style.normalFill : "#24293d")
+                ? (Commons.Style ? Commons.Style.normalFill : "#24293d")
                 : (Commons.Color ? Commons.Color.background : "#1b1e2b")
               border.width: (isActive || (isSelected && isAvailable)) ? 1.5 : 1
               border.color: isActive
                 ? (Commons.Color ? Commons.Color.accent : "#7aa2f7")
                 : (isSelected && isAvailable)
                   ? (Commons.Color ? Commons.Color.foreground : "#a9b1d6")
-                  : (Commons.Color ? Commons.Style.normalBorderColor : "#2b3044")
+                  : (Commons.Style ? Commons.Style.normalBorderColor : "#2b3044")
 
               RowLayout {
                 anchors {
@@ -291,9 +291,9 @@ PanelWindow {
           implicitHeight: 46
           radius: Commons.Style ? Commons.Style.cornerRadius : 10
           opacity: overlayWindow.canSwap ? 1.0 : 0.42
-          color: Commons.Color ? Commons.Style.normalFill : "#202436"
+          color: Commons.Style ? Commons.Style.normalFill : "#202436"
           border.width: 1
-          border.color: Commons.Color ? Commons.Style.normalBorderColor : "#30364c"
+          border.color: Commons.Style ? Commons.Style.normalBorderColor : "#30364c"
 
           RowLayout {
             anchors {
