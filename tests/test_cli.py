@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +35,7 @@ MOCK_HYPRCTL = """#!/usr/bin/env python3
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 state_file = Path(os.environ["MOCK_HYPR_STATE"])
@@ -50,6 +53,14 @@ if args[:2] == ["monitors", "all"] or args[:2] == ["monitors", "-j"]:
 
 if args[:2] == ["keyword", "monitor"]:
     rule = args[2]
+    delay_rule = os.environ.get("MOCK_HYPR_DELAY_RULE", "")
+    if delay_rule and delay_rule in rule:
+        marker = os.environ.get("MOCK_HYPR_MARKER", "")
+        if marker:
+            Path(marker).write_text(rule, encoding="utf-8")
+        delay_sec = float(os.environ.get("MOCK_HYPR_DELAY_SEC", "0"))
+        if delay_sec > 0:
+            time.sleep(delay_sec)
     fail_on = os.environ.get("MOCK_HYPR_FAIL_RULE", "")
     if fail_on and fail_on in rule:
         print("err: invalid monitor rule")
@@ -334,6 +345,168 @@ class DisplayModesCLITest(unittest.TestCase):
         with self.assertRaises(CLI_MOD.DisplayModesError):
             CLI_MOD.validate_monitor_name("$(whoami)")
         self.assertEqual(CLI_MOD.validate_monitor_name("HDMI-A-1"), "HDMI-A-1")
+
+    def _cli_env(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(self.root / "home"),
+                "XDG_CONFIG_HOME": str(self.xdg_config),
+                "XDG_STATE_HOME": str(self.xdg_state),
+                "PATH": f"{self.bin_dir}:{env.get('PATH', '')}",
+                "MOCK_HYPR_STATE": str(self.state_file),
+                "MOCK_HYPR_LOG": str(self.log_file),
+                "MOCK_NOTIFY_LOG": str(self.notify_log),
+            }
+        )
+        if extra_env:
+            env.update(extra_env)
+        return env
+
+    def test_mutation_lock_permissions_and_serialization(self) -> None:
+        self.write_monitors(
+            [
+                make_monitor("eDP-1", x=0, focused=True, ws_id=1),
+                make_monitor("DP-1", x=1920, ws_id=2),
+            ]
+        )
+        seed = self.run_cli("set", "extend", "--json", "--no-notify")
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.log_file.write_text("", encoding="utf-8")
+
+        state_dir = self.xdg_state / "omarchy" / "display-modes"
+        lock_path = state_dir / "mutation.lock"
+        self.assertTrue(lock_path.is_file())
+        self.assertEqual(stat.S_IMODE(state_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600)
+
+        env = self._cli_env()
+        for batch in (
+            (("set", "extend"), ("rollback",), ("swap",)),
+            (("cycle",), ("set", "mirror")),
+        ):
+            self.log_file.write_text("", encoding="utf-8")
+            with open(lock_path, "r+b") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    procs = [
+                        subprocess.Popen(
+                            [sys.executable, str(CLI_PATH), *cmd, "--json", "--no-notify"],
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        )
+                        for cmd in batch
+                    ]
+                    time.sleep(0.25)
+                    for proc in procs:
+                        self.assertIsNone(proc.poll())
+                    self.assertEqual(self.log_file.read_text(encoding="utf-8"), "")
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+                for proc in procs:
+                    _out, err = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 0, err)
+
+    def test_failed_mutation_rollback_does_not_overlap_concurrent_switch(self) -> None:
+        self.write_monitors(
+            [
+                make_monitor("eDP-1", x=0, focused=True, ws_id=1),
+                make_monitor("DP-1", x=1920, ws_id=2),
+            ]
+        )
+        marker = self.root / "in_flight.marker"
+        proc_fail = subprocess.Popen(
+            [sys.executable, str(CLI_PATH), "set", "external", "--json", "--no-notify"],
+            env=self._cli_env(
+                {
+                    "MOCK_HYPR_DELAY_RULE": "DP-1,preferred",
+                    "MOCK_HYPR_DELAY_SEC": "0.35",
+                    "MOCK_HYPR_MARKER": str(marker),
+                    "MOCK_HYPR_FAIL_RULE": "eDP-1,disable",
+                }
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        deadline = time.monotonic() + 5.0
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(marker.exists(), "First mutation did not enter critical section")
+
+        proc_ok = subprocess.Popen(
+            [sys.executable, str(CLI_PATH), "set", "mirror", "--json", "--no-notify"],
+            env=self._cli_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        _out_fail, err_fail = proc_fail.communicate(timeout=5)
+        out_ok, err_ok = proc_ok.communicate(timeout=5)
+
+        self.assertNotEqual(proc_fail.returncode, 0)
+        self.assertIn("restored previous layout", err_fail)
+        self.assertEqual(proc_ok.returncode, 0, err_ok)
+        self.assertEqual(json.loads(out_ok)["activeMode"], "mirror")
+
+        # Final Hyprland state must reflect the newer successful switch, not the older rollback.
+        final_status = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertEqual(final_status["activeMode"], "mirror")
+
+        # Verify rollback completed strictly before the mirror switch began.
+        log_lines = self.log_file.read_text(encoding="utf-8").splitlines()
+        rollback_idx = max(
+            i for i, line in enumerate(log_lines) if "keyword monitor DP-1,1920x1080@60.00,1920x0,1" in line
+        )
+        mirror_idx = next(
+            i for i, line in enumerate(log_lines) if "keyword monitor DP-1,preferred,auto,1,mirror,eDP-1" in line
+        )
+        self.assertLess(rollback_idx, mirror_idx)
+
+        # Recovery snapshot must be valid JSON from the second locked transaction.
+        snapshot_path = self.xdg_state / "omarchy" / "display-modes" / "last-good.json"
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(snapshot["monitors"]), 2)
+        self.assertTrue(all(not m["disabled"] for m in snapshot["monitors"]))
+
+    def test_lock_timeout_preserves_recovery_snapshot(self) -> None:
+        self.write_monitors(
+            [
+                make_monitor("eDP-1", x=0, focused=True, ws_id=1),
+                make_monitor("DP-1", x=1920, ws_id=2),
+            ]
+        )
+        seed = self.run_cli("set", "extend", "--json", "--no-notify")
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.log_file.write_text("", encoding="utf-8")
+
+        state_dir = self.xdg_state / "omarchy" / "display-modes"
+        snapshot_path = state_dir / "last-good.json"
+        lock_path = state_dir / "mutation.lock"
+        before_snapshot = snapshot_path.read_bytes()
+
+        with open(lock_path, "r+b") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                res = self.run_cli(
+                    "set",
+                    "mirror",
+                    "--json",
+                    "--no-notify",
+                    extra_env={"OMARCHY_DISPLAY_MODES_LOCK_TIMEOUT": "0.15"},
+                )
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("timed out", res.stderr.lower())
+        self.assertEqual(self.log_file.read_text(encoding="utf-8"), "")
+        self.assertEqual(snapshot_path.read_bytes(), before_snapshot)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,9 @@ on failed monitor transitions.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -18,10 +21,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
 
 VERSION = "1.0.0"
 APP_NAME = "Display Modes"
+DEFAULT_LOCK_TIMEOUT = 15.0
+LOCK_POLL_INTERVAL = 0.02
 MONITOR_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 CYCLE_ORDER = ("extend", "mirror", "external", "internal")
@@ -84,6 +89,86 @@ def xdg_config_dir() -> Path:
 def xdg_state_dir() -> Path:
     base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
     return Path(base) / "omarchy" / "display-modes"
+
+
+def ensure_state_dir() -> Path:
+    state_dir = xdg_state_dir()
+    if state_dir.is_symlink():
+        raise DisplayModesError(f"Refusing symlinked state directory: {state_dir}")
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(state_dir, 0o700)
+    except OSError:
+        pass
+    return state_dir
+
+
+def _resolve_lock_timeout(timeout: float | None) -> float | None:
+    if timeout is not None:
+        return timeout
+    raw = os.environ.get("OMARCHY_DISPLAY_MODES_LOCK_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_LOCK_TIMEOUT
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise DisplayModesError(
+            f"Invalid OMARCHY_DISPLAY_MODES_LOCK_TIMEOUT value: {raw!r}"
+        ) from exc
+    if parsed < 0:
+        raise DisplayModesError("OMARCHY_DISPLAY_MODES_LOCK_TIMEOUT must be >= 0")
+    return parsed
+
+
+@contextmanager
+def display_mutation_lock(timeout: float | None = None) -> Iterator[None]:
+    """Serialize display mutations and rollbacks across widget and CLI invocations."""
+    state_dir = ensure_state_dir()
+    lock_path = state_dir / "mutation.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise DisplayModesError(
+            f"Failed to open display mutation lock at {lock_path}: {exc}"
+        ) from exc
+
+    acquired = False
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+
+        resolved_timeout = _resolve_lock_timeout(timeout)
+        if resolved_timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            acquired = True
+        else:
+            deadline = time.monotonic() + resolved_timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise DisplayModesError(
+                            f"Failed to acquire display mutation lock at {lock_path}: {exc}"
+                        ) from exc
+                    if time.monotonic() >= deadline:
+                        raise DisplayModesError(
+                            f"Timed out waiting for display mutation lock at {lock_path}"
+                        ) from exc
+                    time.sleep(min(LOCK_POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def atomic_write_text(path: Path, content: str) -> None:
@@ -513,11 +598,13 @@ def cmd_status(args: argparse.Namespace, config: dict[str, Any]) -> int:
     return 0
 
 
-def apply_mode(mode: str, config: dict[str, Any], notify: bool = True) -> dict[str, Any]:
+def _apply_mode_locked(
+    mode: str, config: dict[str, Any]
+) -> tuple[dict[str, Any] | None, tuple[str, str, str] | None, str | None]:
     before = query_monitors(config)
     rules = build_mode_rules(mode, before, config)
 
-    snapshot_path = xdg_state_dir() / "last-good.json"
+    snapshot_path = ensure_state_dir() / "last-good.json"
     atomic_write_json(snapshot_path, {"savedAt": int(time.time()), "monitors": before})
 
     ok, err_msg = apply_rules(rules)
@@ -534,29 +621,37 @@ def apply_mode(mode: str, config: dict[str, Any], notify: bool = True) -> dict[s
 
     if not ok:
         restored, restore_err = restore_snapshot(before)
-        if notify:
-            note = (
-                "Previous display layout restored."
-                if restored
-                else f"Rollback also encountered an error: {restore_err}"
-            )
-            send_notification("Display switch failed", f"{err_msg} {note}", config, urgency="critical")
         try:
             persist_state(build_status(query_monitors(config)))
         except DisplayModesError:
             pass
-        raise DisplayModesError(
+        note = (
+            "Previous display layout restored."
+            if restored
+            else f"Rollback also encountered an error: {restore_err}"
+        )
+        failure_msg = (
             f"{err_msg} ({'restored previous layout' if restored else f'rollback failed: {restore_err}'})"
         )
+        return None, ("Display switch failed", f"{err_msg} {note}", "critical"), failure_msg
 
     status = build_status(post_monitors)
     persist_state(status)
-    if notify:
-        send_notification(
-            f"Display mode: {MODE_META[mode]['label']}",
-            MODE_META[mode]["subtitle"],
-            config,
-        )
+    return (
+        status,
+        (f"Display mode: {MODE_META[mode]['label']}", MODE_META[mode]["subtitle"], "normal"),
+        None,
+    )
+
+
+def apply_mode(mode: str, config: dict[str, Any], notify: bool = True) -> dict[str, Any]:
+    with display_mutation_lock():
+        status, notification, failure_msg = _apply_mode_locked(mode, config)
+    if notify and notification is not None:
+        title, body, urgency = notification
+        send_notification(title, body, config, urgency=urgency)
+    if failure_msg is not None or status is None:
+        raise DisplayModesError(failure_msg or "Display mode switch failed.")
     return status
 
 
@@ -570,20 +665,26 @@ def cmd_set(args: argparse.Namespace, config: dict[str, Any]) -> int:
 
 
 def cmd_cycle(args: argparse.Namespace, config: dict[str, Any]) -> int:
-    monitors = query_monitors(config)
-    status = build_status(monitors)
-    available = [m["id"] for m in status["modes"] if m["available"]]
-    if not available:
-        raise DisplayModesError("No display modes are currently available.")
+    with display_mutation_lock():
+        monitors = query_monitors(config)
+        status = build_status(monitors)
+        available = [m["id"] for m in status["modes"] if m["available"]]
+        if not available:
+            raise DisplayModesError("No display modes are currently available.")
 
-    active = status["activeMode"]
-    if active in available:
-        idx = available.index(active)
-        target = available[(idx + 1) % len(available)]
-    else:
-        target = available[0]
+        active = status["activeMode"]
+        if active in available:
+            idx = available.index(active)
+            target = available[(idx + 1) % len(available)]
+        else:
+            target = available[0]
 
-    new_status = apply_mode(target, config, notify=not args.no_notify)
+        new_status, notification, failure_msg = _apply_mode_locked(target, config)
+    if not args.no_notify and notification is not None:
+        title, body, urgency = notification
+        send_notification(title, body, config, urgency=urgency)
+    if failure_msg is not None or new_status is None:
+        raise DisplayModesError(failure_msg or "Display mode switch failed.")
     if args.json:
         print(json.dumps(new_status))
     else:
@@ -592,21 +693,22 @@ def cmd_cycle(args: argparse.Namespace, config: dict[str, Any]) -> int:
 
 
 def cmd_swap(args: argparse.Namespace, config: dict[str, Any]) -> int:
-    monitors = query_monitors(config)
-    pair = compute_swap_pair(monitors)
-    if len(pair) < 2:
-        raise DisplayModesError(
-            "Workspace swap requires at least two active, non-mirrored monitors."
-        )
+    with display_mutation_lock():
+        monitors = query_monitors(config)
+        pair = compute_swap_pair(monitors)
+        if len(pair) < 2:
+            raise DisplayModesError(
+                "Workspace swap requires at least two active, non-mirrored monitors."
+            )
 
-    m1, m2 = validate_monitor_name(pair[0]), validate_monitor_name(pair[1])
-    res = run_hyprctl(["dispatch", "swapactiveworkspaces", m1, m2])
-    if _hyprctl_output_failed(res):
-        detail = (res.stderr or res.stdout).strip() or f"exit code {res.returncode}"
-        raise DisplayModesError(f"Failed to swap workspaces ({m1} <-> {m2}): {detail}")
+        m1, m2 = validate_monitor_name(pair[0]), validate_monitor_name(pair[1])
+        res = run_hyprctl(["dispatch", "swapactiveworkspaces", m1, m2])
+        if _hyprctl_output_failed(res):
+            detail = (res.stderr or res.stdout).strip() or f"exit code {res.returncode}"
+            raise DisplayModesError(f"Failed to swap workspaces ({m1} <-> {m2}): {detail}")
 
-    refreshed = build_status(query_monitors(config))
-    persist_state(refreshed)
+        refreshed = build_status(query_monitors(config))
+        persist_state(refreshed)
     if not args.no_notify:
         send_notification("Swapped monitor workspaces", f"{m1} ↔ {m2}", config)
     if args.json:
@@ -617,29 +719,30 @@ def cmd_swap(args: argparse.Namespace, config: dict[str, Any]) -> int:
 
 
 def cmd_overlay(_args: argparse.Namespace, _config: dict[str, Any]) -> int:
-    trigger_path = xdg_state_dir() / "overlay-trigger"
+    trigger_path = ensure_state_dir() / "overlay-trigger"
     atomic_write_text(trigger_path, f"{time.time_ns()}\n")
     return 0
 
 
 def cmd_rollback(args: argparse.Namespace, config: dict[str, Any]) -> int:
-    snapshot_path = xdg_state_dir() / "last-good.json"
-    if not snapshot_path.is_file():
-        raise DisplayModesError(f"No saved monitor snapshot found at {snapshot_path}")
-    try:
-        payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise DisplayModesError(f"Corrupt monitor snapshot at {snapshot_path}: {exc}") from exc
-    monitors = payload.get("monitors")
-    if not isinstance(monitors, list) or not monitors:
-        raise DisplayModesError("Saved monitor snapshot is empty.")
+    with display_mutation_lock():
+        snapshot_path = ensure_state_dir() / "last-good.json"
+        if not snapshot_path.is_file():
+            raise DisplayModesError(f"No saved monitor snapshot found at {snapshot_path}")
+        try:
+            payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise DisplayModesError(f"Corrupt monitor snapshot at {snapshot_path}: {exc}") from exc
+        monitors = payload.get("monitors")
+        if not isinstance(monitors, list) or not monitors:
+            raise DisplayModesError("Saved monitor snapshot is empty.")
 
-    ok, err_msg = restore_snapshot(monitors)
-    if not ok:
-        raise DisplayModesError(f"Rollback failed: {err_msg}")
+        ok, err_msg = restore_snapshot(monitors)
+        if not ok:
+            raise DisplayModesError(f"Rollback failed: {err_msg}")
 
-    refreshed = build_status(query_monitors(config))
-    persist_state(refreshed)
+        refreshed = build_status(query_monitors(config))
+        persist_state(refreshed)
     if not args.no_notify:
         send_notification("Display layout restored", "Reverted to previous monitor configuration.", config)
     if args.json:
