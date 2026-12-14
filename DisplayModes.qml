@@ -121,7 +121,7 @@ BarWidget {
   RowLayout {
     id: rowLayout
     anchors.fill: parent
-    spacing: Commons.Theme ? Commons.Theme.spacingSmall : 4
+    spacing: Commons.Style ? Commons.Style.spacing.sm : 4
 
     WidgetButton {
       id: modeButton
