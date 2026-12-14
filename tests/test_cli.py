@@ -335,6 +335,68 @@ class DisplayModesCLITest(unittest.TestCase):
             CLI_MOD.validate_monitor_name("$(whoami)")
         self.assertEqual(CLI_MOD.validate_monitor_name("HDMI-A-1"), "HDMI-A-1")
 
+    def test_display_mutations_and_rollback_serialize_on_shared_lock(self) -> None:
+        import fcntl
+        import time
+
+        self.write_monitors(
+            [
+                make_monitor("eDP-1", x=0, focused=True),
+                make_monitor("DP-1", x=1920),
+            ]
+        )
+        # Seed a valid last-good.json snapshot first.
+        seed = self.run_cli("set", "extend", "--json", "--no-notify")
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.log_file.write_text("", encoding="utf-8")
+
+        state_dir = self.xdg_state / "omarchy" / "display-modes"
+        lock_path = state_dir / "display-modes.lock"
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(self.root / "home"),
+                "XDG_CONFIG_HOME": str(self.xdg_config),
+                "XDG_STATE_HOME": str(self.xdg_state),
+                "PATH": f"{self.bin_dir}:{env.get('PATH', '')}",
+                "MOCK_HYPR_STATE": str(self.state_file),
+                "MOCK_HYPR_LOG": str(self.log_file),
+                "MOCK_NOTIFY_LOG": str(self.notify_log),
+            }
+        )
+
+        with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                proc_set = subprocess.Popen(
+                    [sys.executable, str(CLI_PATH), "set", "mirror", "--json", "--no-notify"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                proc_rb = subprocess.Popen(
+                    [sys.executable, str(CLI_PATH), "rollback", "--json", "--no-notify"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                time.sleep(0.25)
+                # Neither process may run hyprctl while the shared lock is held.
+                self.assertIsNone(proc_set.poll())
+                self.assertIsNone(proc_rb.poll())
+                self.assertEqual(self.log_file.read_text(encoding="utf-8"), "")
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+            out_set, err_set = proc_set.communicate(timeout=5)
+            out_rb, err_rb = proc_rb.communicate(timeout=5)
+            self.assertEqual(proc_set.returncode, 0, err_set)
+            self.assertEqual(proc_rb.returncode, 0, err_rb)
+            self.assertEqual(json.loads(out_set)["activeMode"], "mirror")
+            self.assertTrue(json.loads(out_rb)["activeMode"] in ("extend", "mirror"))
+
 
 if __name__ == "__main__":
     unittest.main()
