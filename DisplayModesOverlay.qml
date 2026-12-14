@@ -130,10 +130,10 @@ PanelWindow {
       width: 440
       implicitHeight: contentCol.implicitHeight + 36
       anchors.centerIn: parent
-      radius: Commons.Theme ? Commons.Theme.radiusLarge : 14
-      color: Commons.Color ? Commons.Color.surface : "#161822"
+      radius: Commons.Style && Commons.Style.cornerRadius > 0 ? Commons.Style.cornerRadius : 14
+      color: Commons.Color ? Commons.Color.popups.background : "#161822"
       border.width: 1
-      border.color: Commons.Color ? Commons.Color.border : "#2e3448"
+      border.color: Commons.Style ? Commons.Style.normalBorderColor : "#2e3448"
 
       MouseArea {
         anchors.fill: parent
@@ -157,7 +157,7 @@ PanelWindow {
           Text {
             text: "Display Modes"
             color: Commons.Color ? Commons.Color.foreground : "#e6e9f2"
-            font.family: Commons.Theme ? Commons.Theme.fontFamily : "sans-serif"
+            font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
             font.pixelSize: 16
             font.bold: true
             Layout.fillWidth: true
@@ -165,9 +165,9 @@ PanelWindow {
 
           Rectangle {
             radius: 6
-            color: Commons.Color ? Commons.Color.surfaceAlt : "#222638"
+            color: Commons.Style ? Commons.Style.normalFill : "#222638"
             border.width: 1
-            border.color: Commons.Color ? Commons.Color.border : "#32384f"
+            border.color: Commons.Style ? Commons.Style.normalBorderColor : "#32384f"
             implicitWidth: badgeText.implicitWidth + 14
             implicitHeight: 24
 
@@ -176,7 +176,7 @@ PanelWindow {
               anchors.centerIn: parent
               text: overlayWindow.monitorCount + (overlayWindow.monitorCount === 1 ? " display" : " displays")
               color: Commons.Color ? Commons.Color.muted : "#9aa3b8"
-              font.family: Commons.Theme ? Commons.Theme.fontFamily : "sans-serif"
+              font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
               font.pixelSize: 11
             }
           }
@@ -200,17 +200,17 @@ PanelWindow {
 
               Layout.fillWidth: true
               implicitHeight: 58
-              radius: Commons.Theme ? Commons.Theme.radius : 10
+              radius: Commons.Style ? Commons.Style.cornerRadius : 10
               opacity: isAvailable ? 1.0 : 0.42
               color: isSelected && isAvailable
-                ? (Commons.Color ? Commons.Color.surfaceAlt : "#24293d")
+                ? (Commons.Style ? Commons.Style.normalFill : "#24293d")
                 : (Commons.Color ? Commons.Color.background : "#1b1e2b")
               border.width: (isActive || (isSelected && isAvailable)) ? 1.5 : 1
               border.color: isActive
                 ? (Commons.Color ? Commons.Color.accent : "#7aa2f7")
                 : (isSelected && isAvailable)
                   ? (Commons.Color ? Commons.Color.foreground : "#a9b1d6")
-                  : (Commons.Color ? Commons.Color.border : "#2b3044")
+                  : (Commons.Style ? Commons.Style.normalBorderColor : "#2b3044")
 
               RowLayout {
                 anchors {
@@ -237,7 +237,7 @@ PanelWindow {
                   Text {
                     text: modelData.label || modelData.id
                     color: Commons.Color ? Commons.Color.foreground : "#e6e9f2"
-                    font.family: Commons.Theme ? Commons.Theme.fontFamily : "sans-serif"
+                    font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
                     font.pixelSize: 13
                     font.bold: modeCard.isActive || modeCard.isSelected
                     elide: Text.ElideRight
@@ -247,7 +247,7 @@ PanelWindow {
                   Text {
                     text: modeCard.isAvailable ? (modelData.subtitle || "") : (modelData.reason || "Unavailable")
                     color: Commons.Color ? Commons.Color.muted : "#8f98ad"
-                    font.family: Commons.Theme ? Commons.Theme.fontFamily : "sans-serif"
+                    font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
                     font.pixelSize: 11
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -266,7 +266,7 @@ PanelWindow {
                   visible: !modeCard.isActive && modeCard.isAvailable
                   text: String(modeCard.index + 1)
                   color: Commons.Color ? Commons.Color.muted : "#6c758a"
-                  font.family: Commons.Theme ? Commons.Theme.fontFamily : "monospace"
+                  font.family: Commons.Style ? Commons.Style.fontFamily : "monospace"
                   font.pixelSize: 11
                 }
               }
@@ -289,11 +289,11 @@ PanelWindow {
           id: swapRow
           Layout.fillWidth: true
           implicitHeight: 46
-          radius: Commons.Theme ? Commons.Theme.radius : 10
+          radius: Commons.Style ? Commons.Style.cornerRadius : 10
           opacity: overlayWindow.canSwap ? 1.0 : 0.42
-          color: Commons.Color ? Commons.Color.surfaceAlt : "#202436"
+          color: Commons.Style ? Commons.Style.normalFill : "#202436"
           border.width: 1
-          border.color: Commons.Color ? Commons.Color.border : "#30364c"
+          border.color: Commons.Style ? Commons.Style.normalBorderColor : "#30364c"
 
           RowLayout {
             anchors {
@@ -313,7 +313,7 @@ PanelWindow {
             Text {
               text: "Swap Monitor Workspaces"
               color: Commons.Color ? Commons.Color.foreground : "#e6e9f2"
-              font.family: Commons.Theme ? Commons.Theme.fontFamily : "sans-serif"
+              font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
               font.pixelSize: 12
               font.bold: true
             }
@@ -321,7 +321,7 @@ PanelWindow {
             Text {
               text: overlayWindow.swapLabel
               color: Commons.Color ? Commons.Color.muted : "#8f98ad"
-              font.family: Commons.Theme ? Commons.Theme.fontFamily : "monospace"
+              font.family: Commons.Style ? Commons.Style.fontFamily : "monospace"
               font.pixelSize: 11
               elide: Text.ElideRight
               Layout.fillWidth: true
@@ -331,7 +331,7 @@ PanelWindow {
             Text {
               text: "S"
               color: Commons.Color ? Commons.Color.muted : "#6c758a"
-              font.family: Commons.Theme ? Commons.Theme.fontFamily : "monospace"
+              font.family: Commons.Style ? Commons.Style.fontFamily : "monospace"
               font.pixelSize: 11
             }
           }
@@ -349,7 +349,7 @@ PanelWindow {
           horizontalAlignment: Text.AlignHCenter
           text: "↑↓ / P select  •  1-4 jump  •  Enter apply  •  S swap  •  Esc close"
           color: Commons.Color ? Commons.Color.muted : "#7a8399"
-          font.family: Commons.Theme ? Commons.Theme.fontFamily : "sans-serif"
+          font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
           font.pixelSize: 10
         }
       }
