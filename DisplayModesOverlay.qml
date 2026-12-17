@@ -6,6 +6,15 @@ import qs.Commons as Commons
 
 PanelWindow {
   id: overlayWindow
+  // Financial Times look and feel (Brian, 2026-12-17)
+  readonly property color ftPaper: "#fff1e5"
+  readonly property color ftCard: "#fff7ef"
+  readonly property color ftInk: "#33302e"
+  readonly property color ftMuted: "#66605c"
+  readonly property color ftClaret: "#990f3d"
+  readonly property color ftTeal: "#0d7680"
+  readonly property color ftRule: "#ccc1b7"
+  readonly property string ftSerif: "Georgia"
 
   property bool shown: false
   property var status: null
@@ -131,9 +140,9 @@ PanelWindow {
       implicitHeight: contentCol.implicitHeight + 36
       anchors.centerIn: parent
       radius: Commons.Style && Commons.Style.cornerRadius > 0 ? Commons.Style.cornerRadius : 14
-      color: Commons.Color ? Commons.Color.popups.background : "#161822"
+      color: overlayWindow.ftPaper
       border.width: 1
-      border.color: Commons.Style ? Commons.Style.normalBorderColor : "#2e3448"
+      border.color: overlayWindow.ftRule
 
       MouseArea {
         anchors.fill: parent
@@ -156,8 +165,8 @@ PanelWindow {
 
           Text {
             text: "Display Modes"
-            color: Commons.Color ? Commons.Color.foreground : "#e6e9f2"
-            font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
+            color: overlayWindow.ftInk
+            font.family: overlayWindow.ftSerif
             font.pixelSize: 16
             font.bold: true
             Layout.fillWidth: true
@@ -165,9 +174,9 @@ PanelWindow {
 
           Rectangle {
             radius: 6
-            color: Commons.Style ? Commons.Style.normalFill : "#222638"
+            color: overlayWindow.ftCard
             border.width: 1
-            border.color: Commons.Style ? Commons.Style.normalBorderColor : "#32384f"
+            border.color: overlayWindow.ftRule
             implicitWidth: badgeText.implicitWidth + 14
             implicitHeight: 24
 
@@ -175,7 +184,7 @@ PanelWindow {
               id: badgeText
               anchors.centerIn: parent
               text: overlayWindow.monitorCount + (overlayWindow.monitorCount === 1 ? " display" : " displays")
-              color: Commons.Color ? Commons.Color.muted : "#9aa3b8"
+              color: overlayWindow.ftMuted
               font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
               font.pixelSize: 11
             }
@@ -203,14 +212,14 @@ PanelWindow {
               radius: Commons.Style ? Commons.Style.cornerRadius : 10
               opacity: isAvailable ? 1.0 : 0.42
               color: isSelected && isAvailable
-                ? (Commons.Style ? Commons.Style.normalFill : "#24293d")
-                : (Commons.Color ? Commons.Color.background : "#1b1e2b")
+                ? (overlayWindow.ftCard)
+                : (overlayWindow.ftPaper)
               border.width: (isActive || (isSelected && isAvailable)) ? 1.5 : 1
               border.color: isActive
-                ? (Commons.Color ? Commons.Color.accent : "#7aa2f7")
+                ? (overlayWindow.ftTeal)
                 : (isSelected && isAvailable)
-                  ? (Commons.Color ? Commons.Color.foreground : "#a9b1d6")
-                  : (Commons.Style ? Commons.Style.normalBorderColor : "#2b3044")
+                  ? (overlayWindow.ftInk)
+                  : (overlayWindow.ftRule)
 
               RowLayout {
                 anchors {
@@ -223,8 +232,8 @@ PanelWindow {
                 Text {
                   text: modelData.icon || "▭"
                   color: modeCard.isActive
-                    ? (Commons.Color ? Commons.Color.accent : "#7aa2f7")
-                    : (Commons.Color ? Commons.Color.foreground : "#c0caf5")
+                    ? (overlayWindow.ftTeal)
+                    : (overlayWindow.ftInk)
                   font.pixelSize: 20
                   Layout.preferredWidth: 26
                   horizontalAlignment: Text.AlignHCenter
@@ -236,7 +245,7 @@ PanelWindow {
 
                   Text {
                     text: modelData.label || modelData.id
-                    color: Commons.Color ? Commons.Color.foreground : "#e6e9f2"
+                    color: overlayWindow.ftInk
                     font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
                     font.pixelSize: 13
                     font.bold: modeCard.isActive || modeCard.isSelected
@@ -246,7 +255,7 @@ PanelWindow {
 
                   Text {
                     text: modeCard.isAvailable ? (modelData.subtitle || "") : (modelData.reason || "Unavailable")
-                    color: Commons.Color ? Commons.Color.muted : "#8f98ad"
+                    color: overlayWindow.ftMuted
                     font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
                     font.pixelSize: 11
                     elide: Text.ElideRight
@@ -257,7 +266,7 @@ PanelWindow {
                 Text {
                   visible: modeCard.isActive
                   text: "✓"
-                  color: Commons.Color ? Commons.Color.accent : "#7aa2f7"
+                  color: overlayWindow.ftTeal
                   font.pixelSize: 16
                   font.bold: true
                 }
@@ -265,7 +274,7 @@ PanelWindow {
                 Text {
                   visible: !modeCard.isActive && modeCard.isAvailable
                   text: String(modeCard.index + 1)
-                  color: Commons.Color ? Commons.Color.muted : "#6c758a"
+                  color: overlayWindow.ftMuted
                   font.family: Commons.Style ? Commons.Style.fontFamily : "monospace"
                   font.pixelSize: 11
                 }
@@ -291,9 +300,9 @@ PanelWindow {
           implicitHeight: 46
           radius: Commons.Style ? Commons.Style.cornerRadius : 10
           opacity: overlayWindow.canSwap ? 1.0 : 0.42
-          color: Commons.Style ? Commons.Style.normalFill : "#202436"
+          color: overlayWindow.ftCard
           border.width: 1
-          border.color: Commons.Style ? Commons.Style.normalBorderColor : "#30364c"
+          border.color: overlayWindow.ftRule
 
           RowLayout {
             anchors {
@@ -305,14 +314,14 @@ PanelWindow {
 
             Text {
               text: "⇄"
-              color: Commons.Color ? Commons.Color.accent : "#7aa2f7"
+              color: overlayWindow.ftTeal
               font.pixelSize: 16
               font.bold: true
             }
 
             Text {
               text: "Swap Monitor Workspaces"
-              color: Commons.Color ? Commons.Color.foreground : "#e6e9f2"
+              color: overlayWindow.ftInk
               font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
               font.pixelSize: 12
               font.bold: true
@@ -320,7 +329,7 @@ PanelWindow {
 
             Text {
               text: overlayWindow.swapLabel
-              color: Commons.Color ? Commons.Color.muted : "#8f98ad"
+              color: overlayWindow.ftMuted
               font.family: Commons.Style ? Commons.Style.fontFamily : "monospace"
               font.pixelSize: 11
               elide: Text.ElideRight
@@ -330,7 +339,7 @@ PanelWindow {
 
             Text {
               text: "S"
-              color: Commons.Color ? Commons.Color.muted : "#6c758a"
+              color: overlayWindow.ftMuted
               font.family: Commons.Style ? Commons.Style.fontFamily : "monospace"
               font.pixelSize: 11
             }
@@ -348,7 +357,7 @@ PanelWindow {
           Layout.fillWidth: true
           horizontalAlignment: Text.AlignHCenter
           text: "↑↓ / P select  •  1-4 jump  •  Enter apply  •  S swap  •  Esc close"
-          color: Commons.Color ? Commons.Color.muted : "#7a8399"
+          color: overlayWindow.ftMuted
           font.family: Commons.Style ? Commons.Style.fontFamily : "sans-serif"
           font.pixelSize: 10
         }
