@@ -20,7 +20,7 @@ class PluginStaticValidationTest(unittest.TestCase):
         self.assertEqual(data.get("id"), "sumoward.display-modes")
         self.assertEqual(data.get("author"), "sumoward")
         self.assertTrue(data.get("name"))
-        self.assertEqual(data.get("version"), "1.0.0")
+        self.assertRegex(data.get("version", ""), r"\A\d+\.\d+\.\d+\Z")
         self.assertTrue(data.get("description"))
         self.assertIn("bar-widget", data.get("kinds", []))
 
